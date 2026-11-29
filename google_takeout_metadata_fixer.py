@@ -783,7 +783,20 @@ def build_exiftool_args(
             ])
 
     if "description" in metadata:
-        args.append(f"-ImageDescription={metadata['description']}")
+        # The three description fields of the Metadata Working Group guidelines, as
+        # ExifTool's MWG module writes them. Readers differ in which one they show as the
+        # caption, so all three are written. Videos have no IPTC.
+        description = metadata["description"]
+        args.append(f"-ImageDescription={description}")
+        args.append(f"-XMP-dc:Description={description}")
+        if not is_video(filepath):
+            args.extend([
+                f"-IPTC:Caption-Abstract={description}",
+                "-IPTC:CodedCharacterSet=UTF8",
+                # Photoshop's checksum of the IPTC block. ExifTool does not update an existing
+                # one by itself, and a stale checksum tells readers the IPTC is out of date.
+                "-Photoshop:IPTCDigest=new",
+            ])
 
     if "people" in metadata:
         for name in metadata["people"]:

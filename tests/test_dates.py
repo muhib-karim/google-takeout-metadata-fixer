@@ -77,8 +77,8 @@ def test_photo_dates_carry_an_explicit_utc_offset():
 
 
 def test_dates_can_be_left_out():
-    metadata = {"datetime": UTC_TEXT, "description": "x"}
-    assert fixer.build_exiftool_args(metadata, "a.jpg", write_dates=False) == ["-ImageDescription=x"]
+    metadata = {"datetime": UTC_TEXT, "people": ["x"]}
+    assert fixer.build_exiftool_args(metadata, "a.jpg", write_dates=False) == ["-XMP:PersonInImage=x"]
     assert fixer.build_exiftool_args({"datetime": UTC_TEXT}, "a.jpg", write_dates=False) == []
 
 

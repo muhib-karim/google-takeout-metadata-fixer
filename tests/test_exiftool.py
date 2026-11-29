@@ -175,3 +175,39 @@ def test_unsupported_file_name_is_reported_not_guessed(tmp_path, jpeg_bytes):
     results = fixer.run_exiftool_batch_detailed([(odd, ["-Artist=x"]), (good, ["-Artist=x"])])
     assert results[0] is not None and not results[0].ok and "line break" in results[0].message
     assert results[1] == fixer.ExifResult(True, "")
+
+
+@pytest.mark.exiftool
+@pytest.mark.parametrize("name", ["photo.jpg", "image.png"])
+def test_description_goes_to_the_exif_iptc_and_xmp_fields(tmp_path, jpeg_bytes, png_bytes, name):
+    # Regression: only EXIF ImageDescription was written; many photo managers take the
+    # caption from the IPTC or XMP field instead.
+    target = tmp_path / name
+    target.write_bytes(jpeg_bytes if name.endswith(".jpg") else png_bytes)
+    caption = "Café on the 2nd day, 写真 ✓"
+    assert fixer.run_exiftool_batch([(target, fixer.build_exiftool_args({"description": caption}, target))]) == (1, 0)
+    tags = read_tags(target, "-ImageDescription", "-XMP-dc:Description", "-IPTC:Caption-Abstract", "-Warning")
+    assert [tags.get(t) for t in ("IFD0:ImageDescription", "XMP-dc:Description", "IPTC:Caption-Abstract")] == [caption] * 3
+    assert "ExifTool:Warning" not in tags
+
+
+@pytest.mark.exiftool
+def test_iptc_checksum_is_kept_current(tmp_path, jpeg_bytes):
+    # A photo that carries Photoshop's IPTC checksum (here: that of an empty IPTC block).
+    # Writing the caption without refreshing it leaves "IPTCDigest is not current".
+    target = tmp_path / "photo.jpg"
+    target.write_bytes(jpeg_bytes)
+    assert fixer.run_exiftool_batch([(target, ["-Photoshop:IPTCDigest=d41d8cd98f00b204e9800998ecf8427e"])]) == (1, 0)
+    assert fixer.run_exiftool_batch([(target, fixer.build_exiftool_args({"description": "x"}, target))]) == (1, 0)
+    tags = read_tags(target, "-IPTC:Caption-Abstract", "-Photoshop:IPTCDigest", "-Warning")
+    assert tags["IPTC:Caption-Abstract"] == "x"
+    assert tags["Photoshop:IPTCDigest"] != "d41d8cd98f00b204e9800998ecf8427e"
+    assert "ExifTool:Warning" not in tags
+
+
+@pytest.mark.exiftool
+def test_video_description_goes_to_xmp(tmp_path, mp4_bytes):
+    target = tmp_path / "clip.mp4"
+    target.write_bytes(mp4_bytes)
+    assert fixer.run_exiftool_batch([(target, fixer.build_exiftool_args({"description": "Day one"}, target))]) == (1, 0)
+    assert read_tags(target, "-XMP-dc:Description")["XMP-dc:Description"] == "Day one"

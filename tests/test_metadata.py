@@ -76,6 +76,10 @@ class TestBuildExiftoolArgs:
             "-GPSAltitude=10",
             "-GPSAltitudeRef#=1",
             "-ImageDescription=Beach",
+            "-XMP-dc:Description=Beach",
+            "-IPTC:Caption-Abstract=Beach",
+            "-IPTC:CodedCharacterSet=UTF8",
+            "-Photoshop:IPTCDigest=new",
             "-XMP:PersonInImage=Alice",
             "-XMP:PersonInImage=Bob",
         ]
