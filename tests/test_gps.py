@@ -47,3 +47,16 @@ def test_coordinates_are_never_written_in_exponent_notation():
     args = fixer.build_exiftool_args({"latitude": 0.00001234, "longitude": -0.00005, "altitude": 0}, "a.jpg")
     assert "-GPSLatitude=0.00001234" in args
     assert "-GPSLongitude=-0.00005" in args
+
+
+@pytest.mark.exiftool
+@pytest.mark.parametrize(("lat", "lng"), POINTS)
+@pytest.mark.parametrize("altitude", [0.0, -420.5, 35.0])
+def test_video_location_is_written_where_apple_photos_reads_it(tmp_path, lat, lng, altitude):
+    # Regression: videos only got XMP GPS tags, which Apple Photos ignores; it reads the
+    # QuickTime Keys location (ISO 6709). The XMP tags are still written for other readers.
+    target = _write(tmp_path, "clip.mp4", {"latitude": lat, "longitude": lng, "altitude": altitude})
+    tags = read_tags(target, "-Keys:GPSCoordinates", "-XMP-exif:GPSLatitude")
+    expected = [lat, lng] + ([altitude] if altitude else [])
+    assert [float(v) for v in str(tags["Keys:GPSCoordinates"]).split()][: len(expected)] == pytest.approx(expected, abs=1e-6)
+    assert tags["XMP-exif:GPSLatitude"] == pytest.approx(lat)

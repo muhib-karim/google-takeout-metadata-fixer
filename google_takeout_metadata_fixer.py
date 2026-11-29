@@ -781,6 +781,13 @@ def build_exiftool_args(
                 f"-GPSAltitude={_format_number(abs(alt))}",
                 f"-GPSAltitudeRef#={0 if alt >= 0 else 1}",
             ])
+        if is_video(filepath):
+            # Apple Photos reads a video's location from the QuickTime Keys tag (ISO 6709)
+            # and ignores the XMP tags above.
+            position = f"{_format_number(lat)}, {_format_number(lng)}"
+            if alt != 0:
+                position += f", {_format_number(alt)}"
+            args.append(f"-Keys:GPSCoordinates={position}")
 
     if "description" in metadata:
         # The three description fields of the Metadata Working Group guidelines, as
