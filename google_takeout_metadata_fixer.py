@@ -1232,6 +1232,7 @@ class TargetResolver:
             self.renamed[name] = [path for _, path in sorted(copies)]
         self.claims: dict[str, str] = {}                 # file name -> entry key that owns it
         self.applied: dict[str, dict[str, Any]] = {}     # file name -> metadata written this run
+        self.applied_size: dict[str, int] = {}           # file name -> zip size of the entry written to it
         for entry_key, name in (store.targets if store else {}).items():
             self.claims.setdefault(name, entry_key)
         self._dates: dict[str, str | None] = {}
@@ -1294,9 +1295,13 @@ class TargetResolver:
             except OSError:
                 continue
 
-        # The same photo listed twice (two albums): its file already got this very metadata.
+        # The same photo listed twice (two albums): its file already got this very metadata,
+        # from a zip entry of the same size. The size matters because phones name a second
+        # shot taken in the same second "<name>_1.jpg", like a renamed copy, and the two
+        # shots have the same capture time.
         for path in candidates:
-            if path.name in self.applied and _same_photo(self.applied[path.name], metadata):
+            if (path.name in self.applied and _same_photo(self.applied[path.name], metadata)
+                    and self.applied_size.get(path.name) == size):
                 return path, "ok"
 
         # A capture time already in the file that agrees with this sidecar.
@@ -1315,9 +1320,10 @@ class TargetResolver:
                 return free[0], "ok"
         return None, "ambiguous"
 
-    def claim(self, entry_key: str, path: Path, metadata: dict[str, Any]) -> None:
+    def claim(self, entry_key: str, path: Path, metadata: dict[str, Any], size: int) -> None:
         self.claims.setdefault(path.name, entry_key)
         self.applied[path.name] = metadata
+        self.applied_size[path.name] = size
 
 
 def _same_photo(first: dict[str, Any], second: dict[str, Any]) -> bool:
@@ -1899,7 +1905,7 @@ def fix_zip_entries(
                     for key in ("datetime", "latitude", "description", "people"):
                         if key in metadata:
                             stats["has_gps" if key == "latitude" else f"has_{key}"] += 1
-                    resolver.claim(entry_key, target, metadata)
+                    resolver.claim(entry_key, target, metadata, size)
                     if options.dry_run:
                         zip_stats["fixed"] += 1
                     else:

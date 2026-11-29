@@ -263,6 +263,29 @@ def test_same_photo_listed_in_two_albums_shares_one_file(tmp_path, monkeypatch, 
     assert _who(out / "IMG_0001.jpg") == (DATE_2015, "Person A")
 
 
+def test_two_shots_from_the_same_second_are_not_taken_for_one_photo(tmp_path, monkeypatch, capsys):
+    # Regression: a phone names its second shot of a second "IMG_0001_1.jpg". Once that one was
+    # written, IMG_0001.jpg (same capture time) was written onto it too and its own file got nothing.
+    zips, out = tmp_path / "zips", tmp_path / "out"
+    zips.mkdir()
+    out.mkdir()
+    write_zip(zips / "takeout-001.zip", {
+        ALBUM + "IMG_0001_1.jpg": PHOTO_2021,
+        ALBUM + "IMG_0001_1.jpg.supplemental-metadata.json": sidecar(timestamp=TS_2015, people=["Person B"], title="IMG_0001_1.jpg"),
+    })
+    write_zip(zips / "takeout-002.zip", {
+        ALBUM + "IMG_0001.jpg": PHOTO_2015,
+        ALBUM + "IMG_0001.jpg.supplemental-metadata.json": sidecar(timestamp=TS_2015, people=["Person A"], title="IMG_0001.jpg"),
+    })
+    (out / "IMG_0001.jpg").write_bytes(PHOTO_2015)
+    (out / "IMG_0001_1.jpg").write_bytes(PHOTO_2021)
+    fixer.run_exiftool_batch([(out / "IMG_0001.jpg", [f"-DateTimeOriginal={DATE_2015}"])])  # an earlier run's date
+    done = [line for line in _run(monkeypatch, capsys, tmp_path).splitlines() if "DONE:" in line]
+    assert len(done) == 2 and all("fixed=1 " in line for line in done)
+    assert _who(out / "IMG_0001.jpg") == (DATE_2015, "Person A")
+    assert _who(out / "IMG_0001_1.jpg") == (DATE_2015, "Person B")
+
+
 def test_renamed_copy_is_used_when_the_plain_name_is_absent(tmp_path, monkeypatch, capsys, jpeg_bytes):
     zips, out = tmp_path / "zips", tmp_path / "out"
     zips.mkdir()
