@@ -34,6 +34,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from google_takeout_metadata_fixer import (  # noqa: E402
+    WRITE_PREFIX,
     ExportSidecars,
     SidecarIndex,
     _loads_object,
@@ -423,8 +424,9 @@ def main():
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     # Staging folders left behind by a run that was killed hold unfinished files only
-    for stale in output_dir.glob(STAGING_PREFIX + "*"):
-        shutil.rmtree(stale, ignore_errors=True)
+    for prefix in (STAGING_PREFIX, WRITE_PREFIX):
+        for stale in output_dir.glob(prefix + "*"):
+            shutil.rmtree(stale, ignore_errors=True)
 
     # Check exiftool
     try:

@@ -30,6 +30,7 @@ This project is a set of Python command-line tools. They read the sidecars strai
   - live photos: `IMG.mp4` / `IMG.mov` use the still image's sidecar
   - the sidecar's JSON `title` field, within the same folder, when names alone cannot decide
 - **Embedded metadata, not just file timestamps:** `DateTimeOriginal`, `CreateDate`, `ModifyDate` with an explicit UTC offset, GPS latitude/longitude/altitude, the description in all three fields the Metadata Working Group defines (EXIF `ImageDescription`, IPTC `Caption-Abstract`, XMP `dc:description`) and `XMP:PersonInImage`. Videos also get `TrackCreateDate`, `TrackModifyDate`, `MediaCreateDate` and `MediaModifyDate`, and their location in the QuickTime `Keys:GPSCoordinates` tag, which is where Apple Photos reads it.
+- **Mislabelled files:** a JPEG named `.HEIC` or `.png`, which ExifTool refuses to write under that name, is written through a correctly named copy. The file keeps its name.
 - **Keeps what the camera recorded:** if a photo already holds a capture time that is the sidecar's instant in another time zone, it is left alone. `--overwrite-dates` forces the sidecar date.
 - **Two sources:** local zip files, or zips left on an Android phone and streamed over ADB (only the JSON sidecars are read, so no local copy of the archives is needed).
 - **Batched ExifTool calls:** 50 files per invocation, with a result for each file.
@@ -194,6 +195,7 @@ GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) runs ruff and mypy, the te
 
 - The fixer only indexes files at the top level of `--output`, not subfolders. This matches the flat layout produced by `extract_takeout_media.py`.
 - Put every zip of an export in the folder given to `--local-zips` (or `--phone-dir`, or the extractor's source folder): a sidecar is looked for in all the zips there. Versions before this one only looked in the zip of the media file. If you ran one of them on a multi-part export, files whose sidecar was in another zip were recorded as having none: delete `fix_metadata_progress.json` and run the fixer again, on the extractor's output folder too.
+- A JPEG named `.HEIC` or `.png` keeps that name; only its metadata is written.
 - Takeout sidecars store the capture instant in UTC, not the local time. When a date has to be written to a photo it is written as UTC with an explicit `+00:00` offset; a photo that already has a consistent camera time keeps it. Videos always get UTC, which is what their date fields are defined to hold.
 - In a flat output folder, two different photos with the same file name can only be told apart by file size or by a capture time already in the file. If neither identifies them, they are reported as ambiguous and left untouched.
 - ExifTool cannot write AVI, MKV, WebM or BMP files. They are listed as errors once and then skipped.

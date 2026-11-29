@@ -50,8 +50,10 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import zipfile
@@ -969,6 +971,102 @@ def run_exiftool_batch(
 
 
 # ---------------------------------------------------------------------------
+# FILES WHOSE NAME DOES NOT MATCH THEIR CONTENT
+#
+# Takeout exports can hold JPEG photos named .HEIC or .png. ExifTool reads them but
+# refuses to write them: "Not a valid HEIC (looks more like a JPEG)". Such a file is written through a copy whose extension fits its content, and the
+# copy then replaces the file. The file keeps its name, because the name is what ties it
+# to its zip entry.
+# ---------------------------------------------------------------------------
+
+WRITE_PREFIX = ".gtmf-write-"  # folders for those copies, next to the file being written
+
+_IMAGE_KIND_BY_SUFFIX = {
+    ".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".gif": "gif", ".webp": "webp", ".heic": "heif", ".heif": "heif",
+}
+_SUFFIX_BY_IMAGE_KIND = {"jpeg": ".jpg", "png": ".png", "gif": ".gif", "webp": ".webp", "heif": ".heic"}
+_HEIF_BRANDS = (b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1")
+
+
+def image_kind(head: bytes) -> str | None:
+    """The still-image format a file starts with: "jpeg", "png", "gif", "webp", "heif", or None."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[4:8] == b"ftyp" and head[8:12] in _HEIF_BRANDS:
+        return "heif"
+    return None
+
+
+def content_suffix(path: str | os.PathLike[str]) -> str | None:
+    """The extension a still image's content calls for, when its own extension says otherwise.
+
+    Returns ".jpg" for a JPEG named "IMG_1.HEIC", for example. None means the name fits the
+    content, or the file is not a still image this check knows.
+    """
+    named = _IMAGE_KIND_BY_SUFFIX.get(Path(path).suffix.lower())
+    if named is None:
+        return None
+    try:
+        with open(path, "rb") as f:
+            actual = image_kind(f.read(16))
+    except OSError:
+        return None
+    if actual is None or actual == named:
+        return None
+    return _SUFFIX_BY_IMAGE_KIND[actual]
+
+
+def _copy_named_for_content(path: str | os.PathLike[str]) -> Path | None:
+    """A copy of a mislabelled image under an extension that fits it, or None if none is needed or possible."""
+    suffix = content_suffix(path)
+    if suffix is None:
+        return None
+    original = Path(path)
+    folder = None
+    try:
+        folder = Path(tempfile.mkdtemp(prefix=WRITE_PREFIX, dir=original.parent))
+        copy = folder / (original.stem + suffix)
+        shutil.copy2(original, copy)
+    except OSError:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        return None  # written under its own name, and ExifTool reports why that fails
+    return copy
+
+
+def _run_batch_by_content(
+    file_args_list: Sequence[tuple[str | os.PathLike[str], Sequence[str]]],
+) -> list[ExifResult | None]:
+    """:func:`run_exiftool_batch_detailed`, writing mislabelled images through a correctly named copy."""
+    batch = list(file_args_list)
+    detours: dict[int, tuple[Path, Path]] = {}  # position in the batch -> (file, copy)
+    try:
+        for i, (path, args) in enumerate(batch):
+            copy = _copy_named_for_content(path)
+            if copy is not None:
+                detours[i] = (Path(path), copy)
+                batch[i] = (copy, args)
+        results = run_exiftool_batch_detailed(batch)
+        for i, (original, copy) in detours.items():
+            result = results[i]
+            if result is not None and result.ok:
+                try:
+                    os.replace(copy, original)
+                except OSError as exc:
+                    results[i] = ExifResult(False, f"Error: the written copy could not replace the file: {exc}")
+        return results
+    finally:
+        for _, copy in detours.values():
+            shutil.rmtree(copy.parent, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # DATE POLICY AND BATCH APPLICATION
 #
 # A sidecar stores the capture instant in UTC. A photo that still has its camera
@@ -1063,6 +1161,8 @@ def apply_metadata_batch(
     Unless ``overwrite_dates`` is set, a photo's embedded capture time is read first and
     kept when it is consistent with the sidecar (see :func:`camera_time_matches`).
     Videos always get the sidecar time, because their date fields are UTC by specification.
+    A still image whose content does not match its extension (a JPEG named .HEIC) is
+    written through a correctly named copy, see :func:`content_suffix`.
     """
     existing: dict[str, str] = {}
     if not overwrite_dates:
@@ -1081,7 +1181,7 @@ def apply_metadata_batch(
         plans.append((build_exiftool_args(metadata, path, write_dates=not keep), keep))
 
     to_run = [(path, args) for (path, _), (args, _) in zip(items, plans, strict=True) if args]
-    results = iter(run_exiftool_batch_detailed(to_run))
+    results = iter(_run_batch_by_content(to_run))
     outcome: list[ApplyResult] = []
     for args, keep in plans:
         if not args:
@@ -1907,6 +2007,10 @@ def main() -> None:
     except FileNotFoundError:
         print("ERROR: ExifTool not found on PATH!")
         sys.exit(1)
+
+    if not options.dry_run:
+        for stale in output_dir.glob(WRITE_PREFIX + "*"):  # copies left by a run that was killed
+            shutil.rmtree(stale, ignore_errors=True)
 
     # Load progress, then index the output files by name
     store = ProgressStore(dry_run=options.dry_run)
