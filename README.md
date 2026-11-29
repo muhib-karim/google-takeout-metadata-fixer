@@ -20,6 +20,7 @@ This project is a set of Python command-line tools. They read the sidecars strai
 
 ## Key features
 
+- **Multi-part exports:** Takeout often puts a photo and its sidecar in different zips of the same export. Every zip is listed and its sidecars are read before anything is matched (`ExportSidecars`), so a sidecar is found in whichever part holds it. While a part cannot be read, files without a sidecar are left for the next run and no sidecar is borrowed.
 - **Sidecar matching per album folder** (`SidecarIndex`) for the naming patterns Takeout produces:
   - the newer `photo.jpg.supplemental-metadata.json` format
   - sidecar names cut short at any point (`.supplemental-metad.json`, `.s.json`, `photo.jpg..json`), including cuts inside a long media name
@@ -133,7 +134,7 @@ flowchart LR
     P -- "adb shell unzip -l / unzip -p<br/>stream cut at listed sizes" --> LS
     P -- "adb exec-out dd<br/>(recover_takeout_zip_metadata.py)" --> CD[Raw central-directory<br/>parser, Zip64 aware]
     CD --> LS
-    LS --> M[SidecarIndex<br/>match per folder]
+    LS --> M[ExportSidecars + SidecarIndex<br/>match per folder,<br/>across all zips]
     M --> PT[parse_takeout_json<br/>validates every field]
     PT --> T[TargetResolver<br/>which output file?]
     O[("Extracted media<br/>--output folder")] --> T
@@ -142,7 +143,7 @@ flowchart LR
     A --> PR[("ProgressStore<br/>journal + progress file")]
 ```
 
-- **`google_takeout_metadata_fixer.py`** is the core. It holds sidecar matching (`SidecarIndex`), sidecar parsing, the date rule and ExifTool batching (`apply_metadata_batch`), target resolution (`TargetResolver`), resume state (`ProgressStore`), the ADB and local zip readers, and the main loop. The recovery helper imports these.
+- **`google_takeout_metadata_fixer.py`** is the core. It holds sidecar matching (`SidecarIndex`, and `ExportSidecars` for the whole export), sidecar parsing, the date rule and ExifTool batching (`apply_metadata_batch`), target resolution (`TargetResolver`), resume state (`ProgressStore`), the ADB and local zip readers, and the main loop. The recovery helper imports these.
 - **`extract_takeout_media.py`** extracts and fixes in one pass. It uses the same matcher, parser and writer as the fixer, stages each file inside the output folder and renames it into place when it is complete.
 - **`adb_resumable_copy.py`** pushes files to the device, skipping ones whose size already matches.
 - **`recover_takeout_zip_metadata.py`** handles zips the phone's `unzip` can't list reliably. It pushes one shell script that reads every JSON's local header and data in a single ADB call, then decompresses with `zlib` on the host.
@@ -192,7 +193,7 @@ GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) runs ruff and mypy, the te
 ## Limitations and roadmap
 
 - The fixer only indexes files at the top level of `--output`, not subfolders. This matches the flat layout produced by `extract_takeout_media.py`.
-- A sidecar is only looked for in the same zip as its media file. Takeout sometimes puts the two in different parts of a multi-part export; those files are counted under "No JSON sidecar found".
+- Put every zip of an export in the folder given to `--local-zips` (or `--phone-dir`, or the extractor's source folder): a sidecar is looked for in all the zips there. Versions before this one only looked in the zip of the media file. If you ran one of them on a multi-part export, files whose sidecar was in another zip were recorded as having none: delete `fix_metadata_progress.json` and run the fixer again, on the extractor's output folder too.
 - Takeout sidecars store the capture instant in UTC, not the local time. When a date has to be written to a photo it is written as UTC with an explicit `+00:00` offset; a photo that already has a consistent camera time keeps it. Videos always get UTC, which is what their date fields are defined to hold.
 - In a flat output folder, two different photos with the same file name can only be told apart by file size or by a capture time already in the file. If neither identifies them, they are reported as ambiguous and left untouched.
 - ExifTool cannot write AVI, MKV, WebM or BMP files. They are listed as errors once and then skipped.

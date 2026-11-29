@@ -28,18 +28,22 @@ import sys
 import tempfile
 import time
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from google_takeout_metadata_fixer import (  # noqa: E402
+    ExportSidecars,
     SidecarIndex,
     _loads_object,
     apply_metadata_batch,
     build_exiftool_args,
     find_json_match,
     is_media,
+    local_read_jsons,
     parse_takeout_json,
+    read_export,
 )
 
 OUTPUT_DIR = "output"
@@ -248,8 +252,19 @@ def adb_pull(remote_path, local_path):
 
 # --- Core processing ---
 
-def process_zip(zip_path, output_dir, progress, zip_index=0, total_zips=0):
+def _read_sidecar(zf, own_names, zip_name, json_entry, sidecars):
+    """Raw bytes of a sidecar: from the open zip when it is there, else from the zip of the export that holds it."""
+    if json_entry in own_names or sidecars is None:
+        return zf.read(json_entry)
+    return sidecars.read_sidecar(zip_name, json_entry)
+
+
+def process_zip(zip_path, output_dir, progress, zip_index=0, total_zips=0, *, sidecars: ExportSidecars | None = None):
     """Extract all media files of one takeout zip, one file at a time, and write their metadata.
+
+    sidecars: the sidecars of every zip of the export (see ``read_export``). A photo's
+    sidecar can be in another zip of a multi-part export; without this, only the sidecars
+    of this zip are considered.
 
     Returns True when every media entry was extracted, which is when the zip may be
     recorded as completed.
@@ -265,7 +280,17 @@ def process_zip(zip_path, output_dir, progress, zip_index=0, total_zips=0):
 
     with zf:
         all_names = zf.namelist()
-        sidecar_index = SidecarIndex(all_names)
+        own_names = set(all_names)
+        parsed_sidecars: Mapping[str, dict[str, Any]] = {}
+        if sidecars is None:
+            sidecar_index = SidecarIndex(all_names)
+        else:
+            if zip_name not in sidecars.listings:
+                # Not read in advance (the phone could not list it, say): read it from this copy
+                listing = [(info.file_size, info.filename) for info in zf.infolist() if not info.is_dir()]
+                sidecars.add_zip(zip_name, listing, local_read_jsons(zip_path, [n for _, n in listing if n.endswith(".json")]))
+            sidecar_index = sidecars.index
+            parsed_sidecars = sidecars.parsed_for(zip_name)
         media_entries = [e for e in all_names if is_media(e) and not e.endswith("/")]
 
         # Calculate total uncompressed media size
@@ -315,7 +340,10 @@ def process_zip(zip_path, output_dir, progress, zip_index=0, total_zips=0):
                 json_entry = sidecar_index.match(entry)
                 if json_entry:
                     try:
-                        metadata = parse_takeout_json(_loads_object(zf.read(json_entry)))
+                        data = parsed_sidecars.get(json_entry)
+                        if data is None:
+                            data = _loads_object(_read_sidecar(zf, own_names, zip_name, json_entry, sidecars))
+                        metadata = parse_takeout_json(data)
                     except (KeyError, OSError, zipfile.BadZipFile, RuntimeError):
                         metadata = {}
 
@@ -441,6 +469,12 @@ def main():
         print(f"Largest zip: {format_size(max(zip_sizes.values()))}")
         print("Needed per cycle: largest zip + output files\n")
 
+        # A photo's sidecar can be in another zip, so the sidecars of every zip are read on
+        # the phone first. A zip the phone cannot list is read from its local copy later.
+        sidecars = None
+        if any(zn not in progress.get("completed_zips", []) for zn in zip_names):
+            sidecars = read_export([(zn, f"{args.source.rstrip('/')}/{zn}") for zn in zip_names], local=False)
+
         overall_start = time.time()
         temp_zip_dir = Path(TEMP_ZIP_DIR)
         temp_zip_dir.mkdir(exist_ok=True)
@@ -461,7 +495,7 @@ def main():
                 continue
 
             try:
-                if process_zip(local_zip, output_dir, progress, zi, len(zip_names)):
+                if process_zip(local_zip, output_dir, progress, zi, len(zip_names), sidecars=sidecars):
                     progress.setdefault("completed_zips", []).append(zip_name)
                 save_progress(progress)
             finally:
@@ -503,7 +537,13 @@ def main():
         print("=== Direct Mode ===")
         print(f"Source:  {source_dir.resolve()}")
         print(f"Output:  {output_dir.resolve()}")
-        print(f"Zips:    {len(zip_files)}\n")
+        print(f"Zips:    {len(zip_files)}")
+
+        # A photo's sidecar can be in another zip, so the sidecars of every zip are read first
+        sidecars = None
+        if any(zp.name not in progress.get("completed_zips", []) for zp in zip_files):
+            sidecars = read_export([(zp.name, str(zp)) for zp in zip_files], local=True)
+        print()
 
         for zi, zip_path in enumerate(zip_files, 1):
             zip_name = zip_path.name
@@ -513,7 +553,7 @@ def main():
                 continue
 
             print(f"[{zi}/{len(zip_files)}] {zip_name}")
-            if process_zip(zip_path, output_dir, progress, zi, len(zip_files)):
+            if process_zip(zip_path, output_dir, progress, zi, len(zip_files), sidecars=sidecars):
                 progress.setdefault("completed_zips", []).append(zip_name)
             save_progress(progress)
             print()

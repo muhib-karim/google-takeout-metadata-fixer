@@ -14,6 +14,7 @@ Changes on `main` since v1.0.0: see the [comparison](https://github.com/muhib-ka
 
 ### Fixed
 
+- Multi-part exports: a sidecar was only looked for in the zip of its media file, but Takeout often puts the two in different parts. On an 8-part export this left three quarters of the files without metadata, and the borrowing rule gave some of Google's numbered duplicates (`image(1).png`, `IMG_1(1).jpg`) the sidecar of a sibling whose file was in another part. The fixer and the extractor now read the sidecars of every zip before matching, with one index for the whole export. While a zip cannot be read, files without a sidecar are left for the next run and no sidecar is borrowed.
 - GPS: southern and western positions were written as northern and eastern ones on MP4, MOV and GIF; altitudes below sea level were written as above.
 - Dates: a photo's local capture time was overwritten with UTC while its old offset tag stayed, shifting the photo by its time zone. Dates before 1970 were replaced by the upload time. One video date tag depended on the time zone of the machine running the tool.
 - Sidecar matching: old-format duplicates (`photo(1).jpg` with `photo.jpg(1).json`), truncated names combined with a duplicate index, names cut inside a long media name, edited copies and live videos of duplicates, and a title fallback that crossed album folders. Results no longer depend on the hash seed, and matching a large old-format zip takes under a second instead of minutes.
@@ -30,6 +31,7 @@ Changes on `main` since v1.0.0: see the [comparison](https://github.com/muhib-ka
 
 ### Changed
 
+- Every zip is listed and its sidecars are read before the first one is processed, including zips finished in an earlier run, since they can hold sidecars for the others. Runs of an earlier version on a multi-part export recorded files whose sidecar was in another zip as having none; delete `fix_metadata_progress.json` to have them looked at again.
 - Python 3.10 or newer is required; CI tests 3.10 to 3.15, with mypy, a secret scan and a dependency audit.
 - The test suite no longer needs Pillow.
 
