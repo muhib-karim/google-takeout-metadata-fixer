@@ -13,6 +13,7 @@ Two modes:
   Local mode: Reads JSON sidecars from local zip files on your computer.
 
 Features:
+  - Finds a sidecar in any zip of a multi-part export, not only in the zip of its media file
   - Handles Google's new 'supplemental-metadata' JSON naming format
   - Handles truncated suffixes (e.g. .supple.json, .supplemental-metad.json)
   - Handles duplicate files: photo(2).jpg -> photo.jpg.supplemental-metadata(2).json
@@ -49,12 +50,14 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import zipfile
-from collections import Counter
+from collections import ChainMap, Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -359,9 +362,14 @@ class SidecarIndex:
     names:  every entry name in the zip
     titles: optional {sidecar entry name: its JSON "title"}, used to settle cases the
             file names alone cannot (two long names cut to the same sidecar name)
+    borrow: whether a file may borrow a same-named sidecar whose own file is not among
+            ``names`` (step 5 of the matching). Only safe when ``names`` is the whole export.
     """
 
-    def __init__(self, names: Iterable[str], titles: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self, names: Iterable[str], titles: Mapping[str, str] | None = None, *, borrow: bool = True
+    ) -> None:
+        self._borrow = borrow
         self._names = set(names)
         self._dirs: dict[str, _Directory] = {}
         for entry in self._names:
@@ -394,7 +402,7 @@ class SidecarIndex:
             directory.media.add(basename)
             directory.resolved = None
         if directory.resolved is None:
-            directory.resolved = _resolve_directory(directory)
+            directory.resolved = _resolve_directory(directory, borrow=self._borrow)
         found = directory.resolved.get(basename)
         if found is not None:
             return parent + found
@@ -460,7 +468,7 @@ def _title_matches(title: str | None, basename: str) -> bool:
     return title is not None and title in (basename, _strip_last_index(basename)[0])
 
 
-def _resolve_directory(directory: _Directory) -> dict[str, str | None]:
+def _resolve_directory(directory: _Directory, *, borrow: bool = True) -> dict[str, str | None]:
     """Assign a sidecar (or None) to every media file of a directory."""
     resolved: dict[str, str | None] = {}
     claimed: set[str] = set()
@@ -524,7 +532,7 @@ def _resolve_directory(directory: _Directory) -> dict[str, str | None]:
 
     # 5. Borrowing: a sidecar for the same name with a different duplicate index, but only
     #    one that no file in this directory matched (its own file is not in the zip).
-    for media in pending:
+    for media in pending if borrow else ():
         if media in resolved:
             continue
         stripped, index = _strip_last_index(media)
@@ -682,6 +690,28 @@ def parse_takeout_json(data: Any) -> dict[str, Any]:
     return metadata
 
 
+def slim_sidecar(data: dict[str, Any]) -> dict[str, Any]:
+    """The part of a sidecar that :func:`parse_takeout_json` reads, in the same shape.
+
+    The sidecars of a whole export are kept in memory while it is processed, and a full
+    sidecar (view count, URL, upload origin, formatted dates) is several times larger.
+    Keep this in step with parse_takeout_json.
+    """
+    slim: dict[str, Any] = {}
+    for key in ("photoTakenTime", "creationTime"):
+        block = data.get(key)
+        if isinstance(block, dict) and "timestamp" in block:
+            slim[key] = {"timestamp": block["timestamp"]}
+    for key in ("geoData", "geoDataExif"):
+        block = data.get(key)
+        if isinstance(block, dict):
+            slim[key] = {k: block[k] for k in ("latitude", "longitude", "altitude") if k in block}
+    for key in ("description", "people", "favorited", "title"):
+        if key in data:
+            slim[key] = data[key]
+    return slim
+
+
 # ---------------------------------------------------------------------------
 # EXIFTOOL COMMAND BUILDING
 # ---------------------------------------------------------------------------
@@ -753,9 +783,29 @@ def build_exiftool_args(
                 f"-GPSAltitude={_format_number(abs(alt))}",
                 f"-GPSAltitudeRef#={0 if alt >= 0 else 1}",
             ])
+        if is_video(filepath):
+            # Apple Photos reads a video's location from the QuickTime Keys tag (ISO 6709)
+            # and ignores the XMP tags above.
+            position = f"{_format_number(lat)}, {_format_number(lng)}"
+            if alt != 0:
+                position += f", {_format_number(alt)}"
+            args.append(f"-Keys:GPSCoordinates={position}")
 
     if "description" in metadata:
-        args.append(f"-ImageDescription={metadata['description']}")
+        # The three description fields of the Metadata Working Group guidelines, as
+        # ExifTool's MWG module writes them. Readers differ in which one they show as the
+        # caption, so all three are written. Videos have no IPTC.
+        description = metadata["description"]
+        args.append(f"-ImageDescription={description}")
+        args.append(f"-XMP-dc:Description={description}")
+        if not is_video(filepath):
+            args.extend([
+                f"-IPTC:Caption-Abstract={description}",
+                "-IPTC:CodedCharacterSet=UTF8",
+                # Photoshop's checksum of the IPTC block. ExifTool does not update an existing
+                # one by itself, and a stale checksum tells readers the IPTC is out of date.
+                "-Photoshop:IPTCDigest=new",
+            ])
 
     if "people" in metadata:
         for name in metadata["people"]:
@@ -921,6 +971,102 @@ def run_exiftool_batch(
 
 
 # ---------------------------------------------------------------------------
+# FILES WHOSE NAME DOES NOT MATCH THEIR CONTENT
+#
+# Takeout exports can hold JPEG photos named .HEIC or .png. ExifTool reads them but
+# refuses to write them: "Not a valid HEIC (looks more like a JPEG)". Such a file is written through a copy whose extension fits its content, and the
+# copy then replaces the file. The file keeps its name, because the name is what ties it
+# to its zip entry.
+# ---------------------------------------------------------------------------
+
+WRITE_PREFIX = ".gtmf-write-"  # folders for those copies, next to the file being written
+
+_IMAGE_KIND_BY_SUFFIX = {
+    ".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".gif": "gif", ".webp": "webp", ".heic": "heif", ".heif": "heif",
+}
+_SUFFIX_BY_IMAGE_KIND = {"jpeg": ".jpg", "png": ".png", "gif": ".gif", "webp": ".webp", "heif": ".heic"}
+_HEIF_BRANDS = (b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1")
+
+
+def image_kind(head: bytes) -> str | None:
+    """The still-image format a file starts with: "jpeg", "png", "gif", "webp", "heif", or None."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[4:8] == b"ftyp" and head[8:12] in _HEIF_BRANDS:
+        return "heif"
+    return None
+
+
+def content_suffix(path: str | os.PathLike[str]) -> str | None:
+    """The extension a still image's content calls for, when its own extension says otherwise.
+
+    Returns ".jpg" for a JPEG named "IMG_1.HEIC", for example. None means the name fits the
+    content, or the file is not a still image this check knows.
+    """
+    named = _IMAGE_KIND_BY_SUFFIX.get(Path(path).suffix.lower())
+    if named is None:
+        return None
+    try:
+        with open(path, "rb") as f:
+            actual = image_kind(f.read(16))
+    except OSError:
+        return None
+    if actual is None or actual == named:
+        return None
+    return _SUFFIX_BY_IMAGE_KIND[actual]
+
+
+def _copy_named_for_content(path: str | os.PathLike[str]) -> Path | None:
+    """A copy of a mislabelled image under an extension that fits it, or None if none is needed or possible."""
+    suffix = content_suffix(path)
+    if suffix is None:
+        return None
+    original = Path(path)
+    folder = None
+    try:
+        folder = Path(tempfile.mkdtemp(prefix=WRITE_PREFIX, dir=original.parent))
+        copy = folder / (original.stem + suffix)
+        shutil.copy2(original, copy)
+    except OSError:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        return None  # written under its own name, and ExifTool reports why that fails
+    return copy
+
+
+def _run_batch_by_content(
+    file_args_list: Sequence[tuple[str | os.PathLike[str], Sequence[str]]],
+) -> list[ExifResult | None]:
+    """:func:`run_exiftool_batch_detailed`, writing mislabelled images through a correctly named copy."""
+    batch = list(file_args_list)
+    detours: dict[int, tuple[Path, Path]] = {}  # position in the batch -> (file, copy)
+    try:
+        for i, (path, args) in enumerate(batch):
+            copy = _copy_named_for_content(path)
+            if copy is not None:
+                detours[i] = (Path(path), copy)
+                batch[i] = (copy, args)
+        results = run_exiftool_batch_detailed(batch)
+        for i, (original, copy) in detours.items():
+            result = results[i]
+            if result is not None and result.ok:
+                try:
+                    os.replace(copy, original)
+                except OSError as exc:
+                    results[i] = ExifResult(False, f"Error: the written copy could not replace the file: {exc}")
+        return results
+    finally:
+        for _, copy in detours.values():
+            shutil.rmtree(copy.parent, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # DATE POLICY AND BATCH APPLICATION
 #
 # A sidecar stores the capture instant in UTC. A photo that still has its camera
@@ -1015,6 +1161,8 @@ def apply_metadata_batch(
     Unless ``overwrite_dates`` is set, a photo's embedded capture time is read first and
     kept when it is consistent with the sidecar (see :func:`camera_time_matches`).
     Videos always get the sidecar time, because their date fields are UTC by specification.
+    A still image whose content does not match its extension (a JPEG named .HEIC) is
+    written through a correctly named copy, see :func:`content_suffix`.
     """
     existing: dict[str, str] = {}
     if not overwrite_dates:
@@ -1033,7 +1181,7 @@ def apply_metadata_batch(
         plans.append((build_exiftool_args(metadata, path, write_dates=not keep), keep))
 
     to_run = [(path, args) for (path, _), (args, _) in zip(items, plans, strict=True) if args]
-    results = iter(run_exiftool_batch_detailed(to_run))
+    results = iter(_run_batch_by_content(to_run))
     outcome: list[ApplyResult] = []
     for args, keep in plans:
         if not args:
@@ -1084,6 +1232,7 @@ class TargetResolver:
             self.renamed[name] = [path for _, path in sorted(copies)]
         self.claims: dict[str, str] = {}                 # file name -> entry key that owns it
         self.applied: dict[str, dict[str, Any]] = {}     # file name -> metadata written this run
+        self.applied_size: dict[str, int] = {}           # file name -> zip size of the entry written to it
         for entry_key, name in (store.targets if store else {}).items():
             self.claims.setdefault(name, entry_key)
         self._dates: dict[str, str | None] = {}
@@ -1146,9 +1295,13 @@ class TargetResolver:
             except OSError:
                 continue
 
-        # The same photo listed twice (two albums): its file already got this very metadata.
+        # The same photo listed twice (two albums): its file already got this very metadata,
+        # from a zip entry of the same size. The size matters because phones name a second
+        # shot taken in the same second "<name>_1.jpg", like a renamed copy, and the two
+        # shots have the same capture time.
         for path in candidates:
-            if path.name in self.applied and _same_photo(self.applied[path.name], metadata):
+            if (path.name in self.applied and _same_photo(self.applied[path.name], metadata)
+                    and self.applied_size.get(path.name) == size):
                 return path, "ok"
 
         # A capture time already in the file that agrees with this sidecar.
@@ -1167,9 +1320,10 @@ class TargetResolver:
                 return free[0], "ok"
         return None, "ambiguous"
 
-    def claim(self, entry_key: str, path: Path, metadata: dict[str, Any]) -> None:
+    def claim(self, entry_key: str, path: Path, metadata: dict[str, Any], size: int) -> None:
         self.claims.setdefault(path.name, entry_key)
         self.applied[path.name] = metadata
+        self.applied_size[path.name] = size
 
 
 def _same_photo(first: dict[str, Any], second: dict[str, Any]) -> bool:
@@ -1503,6 +1657,132 @@ def local_stream_single_json(zip_path, json_entry):
         return zf.read(json_entry)
 
 
+# ---------------------------------------------------------------------------
+# THE SIDECARS OF A WHOLE EXPORT
+#
+# Takeout splits a large export into several zips, and it does not keep a media file and
+# its sidecar in the same one. Matching inside one zip then finds no sidecar for those
+# files. Worse, the borrowing rule of the matcher (a sidecar whose own file is not in the
+# zip may serve a same-named duplicate) hands them the sidecar of a different photo whose
+# file is simply in another part. So every zip is listed and its sidecars are read before
+# anything is matched, and a single SidecarIndex covers the names of all of them.
+# ---------------------------------------------------------------------------
+
+
+class ExportSidecars:
+    """The listings and sidecars of every zip of an export, matched as one."""
+
+    def __init__(self) -> None:
+        self.listings: dict[str, list[tuple[int, str]]] = {}
+        self.unreadable: list[str] = []  # zips whose listing or sidecars could not be read
+        self._parsed: dict[str, dict[str, dict[str, Any]]] = {}
+        self._readers: dict[str, Callable[[str], bytes]] = {}
+        self._holders: dict[str, list[str]] = {}  # sidecar entry -> the zips that contain it
+        self._index: SidecarIndex | None = None
+
+    def add_zip(
+        self,
+        zip_name: str,
+        entries: Iterable[tuple[int, str]],
+        parsed: Mapping[str, dict[str, Any]],
+        read_sidecar: Callable[[str], bytes] | None = None,
+    ) -> None:
+        """Add a zip: its (size, name) listing, the sidecars already parsed, and a reader for the rest."""
+        self.listings[zip_name] = list(entries)
+        self._parsed[zip_name] = {name: slim_sidecar(data) for name, data in parsed.items()}
+        if read_sidecar is not None:
+            self._readers[zip_name] = read_sidecar
+        for _, name in self.listings[zip_name]:
+            if name.endswith(".json"):
+                self._holders.setdefault(name, []).append(zip_name)
+        if zip_name in self.unreadable:
+            self.unreadable.remove(zip_name)
+        self._index = None
+
+    def add_unreadable(self, zip_name: str) -> None:
+        if zip_name not in self.unreadable:
+            self.unreadable.append(zip_name)
+        self._index = None
+
+    @property
+    def complete(self) -> bool:
+        """True when every zip was read, so a file without a sidecar really has none."""
+        return not self.unreadable
+
+    @property
+    def index(self) -> SidecarIndex:
+        """One matcher over the entry names of every zip.
+
+        While a zip is missing, no sidecar is borrowed: its own file may be in that zip.
+        """
+        if self._index is None:
+            titles: dict[str, str] = {}
+            for parsed in self._parsed.values():
+                for name, data in parsed.items():
+                    if isinstance(data.get("title"), str) and data["title"]:
+                        titles.setdefault(name, data["title"])
+            names = [name for entries in self.listings.values() for _, name in entries]
+            self._index = SidecarIndex(names, titles, borrow=self.complete)
+        return self._index
+
+    def parsed_for(self, zip_name: str) -> Mapping[str, dict[str, Any]]:
+        """The parsed sidecars as seen from one zip: its own first, then those of the other zips."""
+        own = self._parsed.get(zip_name, {})
+        return ChainMap(own, *(parsed for name, parsed in self._parsed.items() if name != zip_name))
+
+    def read_sidecar(self, zip_name: str, json_entry: str) -> bytes:
+        """Read a sidecar that was not parsed up front, from zip_name if it holds it, else from a zip that does.
+
+        Raises AdbError when the phone does not answer.
+        """
+        holders = self._holders.get(json_entry, [])
+        source = zip_name if zip_name in holders else next(iter(holders), None)
+        reader = self._readers.get(source) if source is not None else None
+        return reader(json_entry) if reader is not None else b""
+
+
+def read_export(sources: Sequence[tuple[str, str]], *, local: bool) -> ExportSidecars:
+    """List every zip and read its sidecars.
+
+    sources: (zip name, path of the zip) for every zip, the path being local or on the phone.
+    A zip that cannot be listed or read is recorded in ``unreadable`` and the rest go on.
+    """
+    export = ExportSidecars()
+    print(f"\nReading the sidecars of all {len(sources)} zip(s), since a photo and its sidecar can be in different zips...")
+    for number, (zip_name, source) in enumerate(sources, 1):
+        print(f"  [{number}/{len(sources)}] {zip_name}:", end="", flush=True)
+        started = time.time()
+        reader: Callable[[str], bytes]
+        try:
+            if local:
+                entries = local_get_zip_listing(source)
+            else:
+                entries = adb_get_zip_listing(source)
+                if not entries:
+                    raise OSError("the device returned no listing (disconnected, or unzip failed)")
+            sized_json = [(size, name) for size, name in entries if name.endswith(".json")]
+            pairing = "name"
+            # Locally each sidecar is read by name. Over ADB they arrive as one stream (a single
+            # call instead of thousands), which is then cut at the sizes from the listing.
+            if local:
+                parsed = local_read_jsons(source, [name for _, name in sized_json])
+                reader = partial(_local_read_sidecar, source)
+            else:
+                parsed, pairing = pair_json_stream(adb_stream_all_jsons(source), sized_json)
+                reader = partial(adb_stream_single_json, source)
+        except (OSError, zipfile.BadZipFile) as exc:  # AdbError is an OSError
+            print(f" FAILED: {exc}")
+            export.add_unreadable(zip_name)
+            continue
+        media = sum(1 for _, name in entries if is_media(name) and not name.endswith("/"))
+        print(f" {media} media, {len(parsed)}/{len(sized_json)} JSON parsed ({time.time() - started:.1f}s)")
+        if pairing == "none" and sized_json:
+            print("    NOTE: the sidecar stream could not be matched to the listing, so each sidecar")
+            print("          is read separately. This is slower but cannot mix sidecars up.")
+        export.add_zip(zip_name, entries, parsed, reader)
+    return export
+
+
 class Options(NamedTuple):
     dry_run: bool = False
     overwrite_dates: bool = False
@@ -1547,22 +1827,30 @@ def fix_zip_entries(
     store: ProgressStore,
     options: Options,
     stats: dict[str, int],
+    *,
+    sidecar_index: SidecarIndex | None = None,
+    sidecars_complete: bool = True,
 ) -> dict[str, Any]:
     """Match, parse and write the metadata of every media entry of one zip.
 
-    entries:       (uncompressed size, entry name) for every entry in the zip
-    json_data_map: sidecars already read, {entry name: parsed object}
-    read_sidecar:  reads one sidecar that is not in json_data_map (or None if not possible)
+    entries:           (uncompressed size, entry name) for every entry in the zip
+    json_data_map:     sidecars already read, {entry name: parsed object}
+    read_sidecar:      reads one sidecar that is not in json_data_map (or None if not possible)
+    sidecar_index:     a matcher over every zip of the export (see :class:`ExportSidecars`);
+                       without one, only the sidecars of this zip are considered
+    sidecars_complete: False when some zip of the export could not be read. A file without
+                       a sidecar then has no outcome yet, since its sidecar may be in that zip.
 
     Returns the counters for this zip. ``no_result`` counts entries whose outcome is
     unknown; while it is not zero the zip must not be marked completed.
     """
     media_entries = [(size, name) for size, name in entries if is_media(name) and not name.endswith("/")]
-    titles = {
-        name: data["title"] for name, data in json_data_map.items()
-        if isinstance(data.get("title"), str) and data["title"]
-    }
-    sidecar_index = SidecarIndex([name for _, name in entries], titles)
+    if sidecar_index is None:
+        titles = {
+            name: data["title"] for name, data in json_data_map.items()
+            if isinstance(data.get("title"), str) and data["title"]
+        }
+        sidecar_index = SidecarIndex([name for _, name in entries], titles)
     resolver.start_zip(name for _, name in media_entries)
 
     print(f"  Processing {len(media_entries)} media files...")
@@ -1583,6 +1871,9 @@ def fix_zip_entries(
         else:
             metadata: dict[str, Any] | None = None
             json_entry = sidecar_index.match(media_entry)
+            if not json_entry and not sidecars_complete:
+                zip_stats["no_result"] += 1  # its sidecar may be in a zip that could not be read
+                continue
             if not json_entry:
                 zip_stats["no_json"] += 1
             else:
@@ -1614,7 +1905,7 @@ def fix_zip_entries(
                     for key in ("datetime", "latitude", "description", "people"):
                         if key in metadata:
                             stats["has_gps" if key == "latitude" else f"has_{key}"] += 1
-                    resolver.claim(entry_key, target, metadata)
+                    resolver.claim(entry_key, target, metadata, size)
                     if options.dry_run:
                         zip_stats["fixed"] += 1
                     else:
@@ -1723,6 +2014,10 @@ def main() -> None:
         print("ERROR: ExifTool not found on PATH!")
         sys.exit(1)
 
+    if not options.dry_run:
+        for stale in output_dir.glob(WRITE_PREFIX + "*"):  # copies left by a run that was killed
+            shutil.rmtree(stale, ignore_errors=True)
+
     # Load progress, then index the output files by name
     store = ProgressStore(dry_run=options.dry_run)
     print(f"\nIndexing output files in {output_dir}...")
@@ -1773,10 +2068,27 @@ def main() -> None:
     failures: list[str] = []
     unfinished: list[str] = []
 
+    def zip_path(zip_name: str) -> str:
+        if use_local:
+            return str(Path(args.local_zips) / zip_name)
+        return f"{args.phone_dir.rstrip('/')}/{zip_name}"
+
+    def to_process(zip_name: str) -> bool:
+        reopen = options.retry_failed and store.has_failed(zip_name)
+        return zip_name not in store.completed_zips or reopen
+
+    # Every zip is read before any is processed: a photo's sidecar can be in another zip.
+    # A listing that fails must not look like an empty zip, so it is recorded as unreadable.
+    export = ExportSidecars()
+    if any(to_process(name) for name in zip_names):
+        export = read_export([(name, zip_path(name)) for name in zip_names], local=use_local)
+        if export.unreadable:
+            print(f"  NOTE: {len(export.unreadable)} zip(s) could not be read. Files whose sidecar is not found")
+            print("        are left for the next run, since it may be in one of them.")
+
     try:
         for zi, zip_name in enumerate(zip_names, 1):
-            reopen = options.retry_failed and store.has_failed(zip_name)
-            if zip_name in store.completed_zips and not reopen:
+            if not to_process(zip_name):
                 print(f"\n[{zi}/{len(zip_names)}] SKIP (already done): {zip_name}")
                 continue
 
@@ -1784,62 +2096,15 @@ def main() -> None:
             print(f"[{zi}/{len(zip_names)}] {zip_name}")
             print(f"{'=' * 65}")
 
-            remote_zip = f"{args.phone_dir.rstrip('/')}/{zip_name}"
-            zip_source = str(Path(args.local_zips) / zip_name) if use_local else remote_zip
-
-            # Step 1: Get zip listing. A listing that fails must not look like an empty zip.
-            print("  Listing zip contents...", end="", flush=True)
-            t = time.time()
-            try:
-                if use_local:
-                    entries = local_get_zip_listing(zip_source)
-                else:
-                    entries = adb_get_zip_listing(remote_zip)
-                    if not entries:
-                        raise OSError("the device returned no listing (disconnected, or unzip failed)")
-            except (OSError, zipfile.BadZipFile) as exc:
-                print(f" FAILED: {exc}")
-                print("  This zip is left unfinished and will be tried again on the next run.")
+            if zip_name not in export.listings:
+                print("  This zip could not be read; it is left unfinished and will be tried again on the next run.")
                 unfinished.append(zip_name)
                 continue
-            media_count = sum(1 for _, name in entries if is_media(name) and not name.endswith("/"))
-            json_entries = [name for _, name in entries if name.endswith(".json")]
-            print(f" {media_count} media, {len(json_entries)} JSON ({time.time()-t:.1f}s)")
 
-            # Step 2: Read the JSON sidecars. Locally each one is read by name. Over ADB they
-            # arrive as one stream (a single call instead of thousands), which is then cut at
-            # the sizes from the listing.
-            sized_json = [(size, name) for size, name in entries if name.endswith(".json")]
-            print("  Streaming JSON metadata...", end="", flush=True)
-            t = time.time()
-            pairing = "name"
-            read_sidecar: Callable[[str], bytes]
-            if use_local:
-                json_data_map = local_read_jsons(zip_source, json_entries)
-                json_size = sum(size for size, _ in sized_json)
-                read_sidecar = partial(_local_read_sidecar, zip_source)
-            else:
-                try:
-                    raw_json_bytes = adb_stream_all_jsons(remote_zip)
-                except AdbError as exc:
-                    print(f" FAILED: {exc}")
-                    print("  This zip is left unfinished and will be tried again on the next run.")
-                    unfinished.append(zip_name)
-                    continue
-                json_size = len(raw_json_bytes)
-                json_data_map, pairing = pair_json_stream(raw_json_bytes, sized_json)
-                read_sidecar = partial(adb_stream_single_json, remote_zip)
-            print(f" {format_size(json_size)} ({time.time()-t:.1f}s)")
-
-            # Step 3: Report what could be parsed
-            print(f"  Parsing JSON sidecars... {len(json_data_map)}/{len(json_entries)} parsed")
-            if pairing == "none" and json_entries:
-                print("  NOTE: the sidecar stream could not be matched to the listing, so each sidecar")
-                print("        is read separately. This is slower but cannot mix sidecars up.")
-
-            # Step 4: Process each media file
             zip_stats = fix_zip_entries(
-                zip_name, entries, json_data_map, read_sidecar, resolver, store, options, stats
+                zip_name, export.listings[zip_name], export.parsed_for(zip_name),
+                partial(export.read_sidecar, zip_name), resolver, store, options, stats,
+                sidecar_index=export.index, sidecars_complete=export.complete,
             )
 
             # A zip is finished once every entry has an outcome. Nothing is saved in a dry run,

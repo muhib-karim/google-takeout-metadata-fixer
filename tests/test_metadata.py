@@ -76,6 +76,10 @@ class TestBuildExiftoolArgs:
             "-GPSAltitude=10",
             "-GPSAltitudeRef#=1",
             "-ImageDescription=Beach",
+            "-XMP-dc:Description=Beach",
+            "-IPTC:Caption-Abstract=Beach",
+            "-IPTC:CodedCharacterSet=UTF8",
+            "-Photoshop:IPTCDigest=new",
             "-XMP:PersonInImage=Alice",
             "-XMP:PersonInImage=Bob",
         ]
@@ -85,6 +89,15 @@ class TestBuildExiftoolArgs:
         assert "-TrackCreateDate=2021:01:01 00:00:00" in args
         assert "-MediaModifyDate=2021:01:01 00:00:00" in args
         assert len(args) == 7
+
+    def test_video_gets_the_location_and_description_tags_it_can_hold(self):
+        meta = {"latitude": -33.5, "longitude": -70.25, "altitude": -10, "description": "Beach"}
+        args = build_exiftool_args(meta, "clip.mov")
+        assert "-Keys:GPSCoordinates=-33.5, -70.25, -10" in args
+        assert "-XMP-dc:Description=Beach" in args
+        assert not any(a.startswith(("-IPTC:", "-Photoshop:")) for a in args)
+        assert "-Keys:GPSCoordinates=1, 2" in build_exiftool_args({"latitude": 1.0, "longitude": 2.0, "altitude": 0}, "a.mp4")
+        assert not any(a.startswith("-Keys:") for a in build_exiftool_args(meta, "a.jpg"))
 
     def test_zero_altitude_omitted(self):
         args = build_exiftool_args({"latitude": 1.0, "longitude": 2.0, "altitude": 0}, "a.jpg")
