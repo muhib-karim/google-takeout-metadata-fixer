@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Takeout Metadata Fixer logo">
+
+        <rect x="0" y="0" width="256" height="256" rx="12" fill="#15181C"/>
+        <polygon points="128,36 204,68 204,136 128,216 52,136 52,68" fill="#1D4ED8"/>
+        <polygon points="128,68 176,88 176,130 128,182 80,130 80,88" fill="#15181C"/>
+        <rect x="116" y="96" width="24" height="56" rx="4" fill="#15624B"/>
+</svg>

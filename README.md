@@ -1,6 +1,20 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Google Takeout Metadata Fixer" width="100%">
+  <img src="docs/assets/brand/banner.png" alt="Google Takeout Metadata Fixer" width="100%">
 </p>
+
+<!-- vet-brand-kit:start -->
+<p align="center">
+  <img src="docs/assets/brand/logo.svg" alt="Takeout Metadata Fixer logo" width="60" height="60">
+</p>
+
+<p align="center">
+  <a href="https://muhib-karim.github.io/google-takeout-metadata-fixer/"><img src="docs/assets/brand/btn-site.svg" alt="Live Homepage"></a>
+  <a href="#quick-start"><img src="docs/assets/brand/btn-quickstart.svg" alt="Quickstart"></a>
+  <a href="#1-fix-metadata-on-already-extracted-media"><img src="docs/assets/brand/btn-features.svg" alt="How It Works"></a>
+  <a href="SECURITY.md"><img src="docs/assets/brand/btn-security.svg" alt="Security"></a>
+</p>
+<!-- vet-brand-kit:end -->
+
 
 <p align="center"><b>Restore dates, GPS, descriptions and people tags from Google Takeout JSON sidecars.</b></p>
 
@@ -11,6 +25,13 @@
 </p>
 
 ---
+
+
+<!-- vet-poster:start -->
+<p align="center">
+  <img src="docs/assets/brand/poster.png" alt="Takeout Metadata Fixer architecture overview" width="100%">
+</p>
+<!-- vet-poster:end -->
 
 ## What it is
 
