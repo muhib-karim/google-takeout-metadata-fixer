@@ -43,8 +43,10 @@ from google_takeout_metadata_fixer import (  # noqa: E402
     find_json_match,
     is_media,
     local_read_jsons,
+    parse_adb_devices,
     parse_takeout_json,
     read_export,
+    sh_quote,
 )
 
 OUTPUT_DIR = "output"
@@ -98,16 +100,27 @@ def record_processed(progress, entry_key, output_name):
 
 
 def save_progress(progress):
+    tmp = f"{PROGRESS_FILE}.tmp.{os.getpid()}"
     for _attempt in range(5):
         try:
-            tmp = PROGRESS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(progress, f, indent=2)
+                f.flush()
             os.replace(tmp, PROGRESS_FILE)
             break
         except PermissionError:
             time.sleep(1)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
     else:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         # Last resort: just write directly
         with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
             json.dump(progress, f, indent=2)
@@ -148,8 +161,7 @@ def get_unique_output_path(output_dir, filename):
 def check_adb():
     try:
         r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10)
-        lines = [l.strip() for l in r.stdout.strip().split("\n")[1:] if l.strip()]
-        devices = [l for l in lines if "device" in l]
+        devices = parse_adb_devices(r.stdout)
         if not devices:
             print("ERROR: No Android device found. Connect your phone and enable USB debugging.")
             sys.exit(1)
@@ -163,7 +175,7 @@ def check_adb():
 def adb_list_zips(remote_dir):
     """List zip files on the Android device."""
     result = subprocess.run(
-        ["adb", "shell", "ls", "-1", remote_dir],
+        ["adb", "shell", f"ls -1 {sh_quote(remote_dir)}"],
         capture_output=True, text=True, timeout=30,
     )
     if result.returncode != 0:
@@ -176,7 +188,7 @@ def adb_list_zips(remote_dir):
 def adb_get_file_size(remote_path):
     """Get file size on Android device in bytes."""
     r = subprocess.run(
-        ["adb", "shell", "stat", "-c", "%s", remote_path],
+        ["adb", "shell", f"stat -c %s {sh_quote(remote_path)}"],
         capture_output=True, text=True, timeout=10,
     )
     if r.returncode == 0:
@@ -309,7 +321,10 @@ def process_zip(zip_path, output_dir, progress, zip_index=0, total_zips=0, *, si
         zip_start = time.time()
 
         for i, entry in enumerate(media_entries, 1):
-            filename = Path(entry).name
+            filename = os.path.basename(entry.replace('\\', '/'))
+            if filename in ('', '.', '..'):
+                errors += 1
+                continue
             entry_key = f"{zip_name}::{entry}"
 
             # Get file size from zip info

@@ -35,6 +35,7 @@ Issues = "https://github.com/muhib-karim/google-takeout-metadata-fixer/issues"
 [tool.setuptools]
 py-modules = [
     "google_takeout_metadata_fixer",
+    "takeout_accel",
     "extract_takeout_media",
     "recover_takeout_zip_metadata",
     "adb_resumable_copy",

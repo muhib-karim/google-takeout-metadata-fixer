@@ -171,6 +171,34 @@ flowchart LR
 - **`recover_takeout_zip_metadata.py`** handles zips the phone's `unzip` can't list reliably. It pushes one shell script that reads every JSON's local header and data in a single ADB call, then decompresses with `zlib` on the host.
 - **`google_photos_downloader.py`** is an optional downloader that uses the Google Photos Library API with your own OAuth client.
 
+## Optional native Rust accelerator (`takeout_fast`)
+
+All core tools remain zero-dependency pure Python using only the standard library. For very large Takeout archives (tens of thousands of photos across multi-part zips), an optional PyO3/maturin Rust accelerator crate is provided in [`rust/takeout_fast/`](rust/takeout_fast/) and loaded transparently via [`takeout_accel.py`](takeout_accel.py) (disable at any time with `TAKEOUT_DISABLE_RUST=1`).
+
+Accelerated operations:
+- **Parallel O(1) Aho-Corasick + HashMap sidecar matcher** (`resolve_all_sidecars`, `resolve_directory_sidecars`) running across album folders in parallel with Rayon, matching all supplemental-metadata, UTF-16 truncation, numbered-duplicate, 12 localized `-edited`, live-photo, title, and borrowing rules with 100% parity to Python.
+- **Single-pass Rust ZIP listing + parallel JSON sidecar parser & slimmer** (`read_local_zip_sidecars`) and **zero-copy ZIP/Zip64 central-directory parser** (`parse_central_directory`).
+- **Rayon parallel Takeout media walker, magic-byte content-type mismatch scanner, streaming JPEG/PNG EXIF `DateTimeOriginal` scanner, and size-bucketed streaming SHA-256 deduplicator** (`walk_media_dir`, `scan_content_suffixes`, `scan_jpeg_png_exif_dates`, `deduplicate_sha256`).
+
+Build from source (requires Rust toolchain and `maturin`):
+
+```bash
+maturin build --release -m rust/takeout_fast/Cargo.toml
+pip install rust/takeout_fast/target/wheels/takeout_fast-*.whl
+```
+
+Reproducible benchmark (`python benchmarks/bench_rust_accel.py` on Linux x86_64, 8 vCPUs, Python 3.13.18):
+
+| Workload | Baseline | Optimized Python (`TAKEOUT_DISABLE_RUST=1`) | Rust `takeout_fast` | Speedup vs Baseline |
+|---|---:|---:|---:|---:|
+| Sidecar matching (21,770 entries, 41 albums) | 240.12 ms | 131.72 ms | 59.78 ms | **4.02x** |
+| Local ZIP read + slim (3,000 JSONs / 6,000 entries) | 137.01 ms | 137.01 ms | 81.72 ms | **1.68x** |
+| ZIP central-directory binary parse (6,000 entries) | 12.61 ms | 12.61 ms | 2.77 ms | **4.55x** |
+| Magic-byte content-type scan (2,000 files) | 30.80 ms | 30.80 ms | 2.88 ms | **10.71x** |
+| Streaming JPEG/PNG EXIF date scan (2,000 files) | 36.49 ms | 36.49 ms | 4.33 ms | **8.42x** |
+| Size-bucketed SHA-256 deduplicator (2,000 files) | 33.01 ms | 33.01 ms | 11.89 ms | **2.78x** |
+| Directory media walk (2,000 files) | 9.28 ms | 9.28 ms | 5.25 ms | **1.77x** |
+
 ## Testing
 
 The test suite builds every fixture itself (an embedded 8×8 JPEG, generated PNG and MP4 files, synthetic Takeout zips in a temp directory), so no real photos, locations or names are stored in the repo, and no imaging library is needed. It has more than 240 tests:

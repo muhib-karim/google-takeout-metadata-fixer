@@ -9,10 +9,15 @@ Changes on `main` since v1.0.0: see the [comparison](https://github.com/muhib-ka
 
 ### Security
 
+- Hardened `extract_takeout_media.py` and `recover_takeout_zip_metadata.py` against ADB shell injection by quoting remote paths with `sh_quote`, using `parse_adb_devices` to ignore unauthorized/offline devices, replacing a predictable temp script path with `NamedTemporaryFile`, normalizing backslashes against Zip-slip, and writing OAuth tokens atomically (`0o600` temp file + `os.replace`) in `google_photos_downloader.py`.
+
 - Sidecar text is escaped before it is passed to ExifTool. A multi-line description used to be split into several arguments, so its later lines were read as file names and options.
 - File paths are passed to ExifTool as absolute paths, so a file name starting with `-` or `#` is no longer read as an option or a comment.
 
 ### Fixed
+
+- Eliminated O(M × S) quadratic directory scans in `_resolve_directory` Step 5 borrowing via an O(1) target index (`by_target_any`) and cached `claimed_values` in `SidecarIndex.match` (up to 4.0x faster matching with Rust).
+- Eliminated O(N²) `bytes +=` central-directory concatenation in `recover_takeout_zip_metadata.py`, redundant `Path` allocations in `is_media`, repeated `stat()` syscalls in `TargetResolver`, unclosed journal handles in `ProgressStore`, and full-video RAM buffering in `google_photos_downloader.py`.
 
 - Multi-part exports: a sidecar was only looked for in the zip of its media file, but Takeout often puts the two in different parts. On an 8-part export this left three quarters of the files without metadata, and the borrowing rule gave some of Google's numbered duplicates (`image(1).png`, `IMG_1(1).jpg`) the sidecar of a sibling whose file was in another part. The fixer and the extractor now read the sidecars of every zip before matching, with one index for the whole export. While a zip cannot be read, files without a sidecar are left for the next run and no sidecar is borrowed.
 - JPEG photos named `.HEIC` or `.png`, common in Takeout exports, got no metadata: ExifTool refuses to write them ("Not a valid HEIC (looks more like a JPEG)"). They are now written through a correctly named copy and keep their name.
@@ -28,6 +33,9 @@ Changes on `main` since v1.0.0: see the [comparison](https://github.com/muhib-ka
 - A sidecar field with an unexpected type or value aborted the whole run.
 
 ### Added
+
+- Optional native Rust accelerator crate `rust/takeout_fast/` (PyO3 + maturin + Rayon + Aho-Corasick) wired transparently via `takeout_accel.py` with 100%-parity pure-Python fallback (`TAKEOUT_DISABLE_RUST=1`): parallel O(1) sidecar matcher, single-pass ZIP sidecar reader, zero-copy ZIP/Zip64 central-directory parser, parallel magic-byte content-type and streaming JPEG/PNG EXIF date scanners, and size-bucketed SHA-256 deduplicator.
+- Parity tests (`tests/test_rust_accel.py`) and reproducible benchmark (`benchmarks/bench_rust_accel.py`).
 
 - `--overwrite-dates` and `--retry-failed`.
 - A photo's embedded capture time is kept when it is consistent with the sidecar.

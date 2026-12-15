@@ -29,6 +29,7 @@ PROGRESS_FILE = "fix_metadata_progress.json"
 ZIP_NAME = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import takeout_accel  # noqa: E402
 from google_takeout_metadata_fixer import (  # noqa: E402
     EXIFTOOL_BATCH_SIZE,
     SidecarIndex,
@@ -38,8 +39,10 @@ from google_takeout_metadata_fixer import (  # noqa: E402
     format_time,
     is_media,
     load_progress,
+    parse_adb_devices,
     parse_takeout_json,
     save_progress,
+    sh_quote,
 )
 
 
@@ -51,7 +54,7 @@ def adb_read_bytes(offset, length):
     skip_blocks = offset // bs
     skip_remainder = offset % bs
     count_blocks = (length + skip_remainder + bs - 1) // bs
-    cmd = f'dd if="{REMOTE_ZIP}" bs={bs} skip={skip_blocks} count={count_blocks} 2>/dev/null'
+    cmd = f"dd if={sh_quote(str(REMOTE_ZIP))} bs={bs} skip={skip_blocks} count={count_blocks} 2>/dev/null"
     r = subprocess.run(["adb", "exec-out", cmd], capture_output=True, timeout=120)
     return r.stdout[skip_remainder:skip_remainder + length]
 
@@ -95,6 +98,8 @@ def parse_zip64_eocd(data):
 
 def parse_central_directory(cd_data):
     """Parse central directory. Returns list of dicts with name, local_offset, comp_size, uncomp_size, method, name_len."""
+    if takeout_accel.using_rust():
+        return takeout_accel.parse_central_directory_fast(cd_data)
     entries = []
     pos = 0
     while pos + 46 <= len(cd_data):
@@ -169,49 +174,54 @@ def batch_extract_jsons(json_entries):
 
     # Generate shell script with all dd commands
     # Use bs=1 for exact positioning (shell script runs on phone, no ADB overhead per command)
-    script_lines = [f'Z="{REMOTE_ZIP}"']
+    script_lines = [f"Z={sh_quote(str(REMOTE_ZIP))}"]
     for _, offset, read_size, _, _ in read_specs:
         script_lines.append(f'dd if="$Z" bs=1 skip={offset} count={read_size} 2>/dev/null')
 
     script_content = "\n".join(script_lines) + "\n"
     print(f"  Script: {len(json_entries)} dd commands ({len(script_content):,} bytes)")
 
-    # Write script to temp file and push to phone
-    script_path = os.path.join(tempfile.gettempdir(), "read_jsons.sh")
-    with open(script_path, "w", newline="\n") as f:
-        f.write(script_content)
+    # Write script to a private unpredictable temp file and always remove it
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".sh", delete=False, newline="\n") as tf:
+        tf.write(script_content)
+        script_path = tf.name
 
-    remote_script = "/data/local/tmp/read_jsons.sh"
+    remote_script = f"/data/local/tmp/read_jsons_{os.getpid()}.sh"
     print("  Pushing script to phone...")
-    r = subprocess.run(
-        ["adb", "push", script_path, remote_script],
-        capture_output=True, text=True, timeout=30,
-    )
-    if r.returncode != 0:
-        # Try /sdcard/Download instead
-        remote_script = "/sdcard/Download/read_jsons.sh"
-        subprocess.run(
+    try:
+        r = subprocess.run(
             ["adb", "push", script_path, remote_script],
             capture_output=True, text=True, timeout=30,
         )
-    os.unlink(script_path)
+        if r.returncode != 0:
+            # Try /sdcard/Download instead
+            remote_script = f"/sdcard/Download/read_jsons_{os.getpid()}.sh"
+            subprocess.run(
+                ["adb", "push", script_path, remote_script],
+                capture_output=True, text=True, timeout=30,
+            )
+    finally:
+        try:
+            os.unlink(script_path)
+        except OSError:
+            pass
 
     # Run the script — this is the ONE big ADB call
     print("  Running batch extraction (single ADB call for all JSONs)...")
     t0 = time.time()
-    extraction = subprocess.run(
-        ["adb", "exec-out", f"sh {remote_script}"],
-        capture_output=True, timeout=3600,  # 1 hour max
-    )
-    raw_output = extraction.stdout
-    elapsed = time.time() - t0
-    print(f"  Got {format_size(len(raw_output))} in {format_time(elapsed)}")
-
-    # Cleanup remote script
-    subprocess.run(
-        ["adb", "shell", f"rm -f {remote_script}"],
-        capture_output=True, timeout=10,
-    )
+    try:
+        extraction = subprocess.run(
+            ["adb", "exec-out", f"sh {sh_quote(remote_script)}"],
+            capture_output=True, timeout=3600,  # 1 hour max
+        )
+        raw_output = extraction.stdout
+        elapsed = time.time() - t0
+        print(f"  Got {format_size(len(raw_output))} in {format_time(elapsed)}")
+    finally:
+        subprocess.run(
+            ["adb", "shell", f"rm -f {sh_quote(remote_script)}"],
+            capture_output=True, timeout=10,
+        )
 
     # Parse the concatenated output
     print("  Parsing JSON payloads...")
@@ -318,15 +328,15 @@ def main():
     # Verify ADB
     print("\nChecking ADB...")
     r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10)
-    devices = [l for l in r.stdout.strip().split("\n")[1:] if "device" in l and "offline" not in l]
+    devices = parse_adb_devices(r.stdout)
     if not devices:
         print("ERROR: No ADB device found!")
         sys.exit(1)
-    print(f"  Device: {devices[0].split()[0]}")
+    print(f"  Device: {devices[0]}")
 
     # Get zip size
     r = subprocess.run(
-        ["adb", "shell", f'stat -c %s "{REMOTE_ZIP}"'],
+        ["adb", "shell", f"stat -c %s {sh_quote(str(REMOTE_ZIP))}"],
         capture_output=True, text=True, timeout=10,
     )
     zip_size = int(r.stdout.strip())
@@ -357,7 +367,7 @@ def main():
 
     # Step 2: Read and parse central directory
     print("\nStep 2: Reading central directory...")
-    cd_data = b""
+    cd_chunks: list[bytes] = []
     chunk_size = 4 * 1024 * 1024
     bytes_read = 0
     while bytes_read < cd_size:
@@ -365,8 +375,9 @@ def main():
         chunk = adb_read_bytes(cd_offset + bytes_read, read_size)
         if not chunk:
             break
-        cd_data += chunk
+        cd_chunks.append(chunk)
         bytes_read += len(chunk)
+    cd_data = b"".join(cd_chunks)
     print(f"  Got {format_size(len(cd_data))}")
 
     print("  Parsing entries...")

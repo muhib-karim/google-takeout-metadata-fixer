@@ -89,7 +89,7 @@
         <a class="btn" href="https://github.com/muhib-karim/google-takeout-metadata-fixer/blob/main/SECURITY.md">Security</a>
       </div>
     </section>
-    <section class="metrics"><div class="metric"><strong>EXIF + GPS</strong><span>Restores dates, location, captions</span></div><div class="metric"><strong>Multi-Part Zip</strong><span>Handles split Takeout archives</span></div><div class="metric"><strong>Non-Destructive</strong><span>Dry-run mode and verified writes</span></div></section>
+    <section class="metrics"><div class="metric"><strong>EXIF + GPS</strong><span>Restores dates, location, captions</span></div><div class="metric"><strong>Multi-Part Zip</strong><span>Handles split Takeout archives</span></div><div class="metric"><strong>Non-Destructive</strong><span>Dry-run mode and verified writes</span></div><div class="metric"><strong>Up to 4.0x Faster</strong><span>Optional Rust <code>takeout_fast</code> engine</span></div></section>
     <section class="cmd-panel">
       <h2>Quickstart</h2>
       <div class="cmd-box">git clone https://github.com/muhib-karim/google-takeout-metadata-fixer.git &amp;&amp; cd google-takeout-metadata-fixer &amp;&amp; pip install -e .</div>
@@ -110,6 +110,11 @@
           <h3>Tested Python CLI</h3>
           <ul><li>Automated pytest regression test suite</li><li>CodeQL security workflow pinned in CI</li><li>Zero cloud uploads, 100% local execution</li><li>MIT open-source photo archive utility</li></ul>
         </div></section>
+    <section class="cmd-panel">
+      <h2>Optional Rust Accelerator (<code>takeout_fast</code>)</h2>
+      <p style="margin:0 0 12px;color:var(--muted);font-size:15px;">Build <code>rust/takeout_fast</code> with <code>maturin build --release</code> for parallel Rayon/Aho-Corasick sidecar matching (240.1 ms → 59.8 ms, <strong>4.02x</strong>), magic-byte scanning (10.71x), streaming EXIF scanning (8.42x), and SHA-256 deduplication (2.78x). Falls back transparently to pure Python when absent or when <code>TAKEOUT_DISABLE_RUST=1</code>.</p>
+      <div class="cmd-box">maturin build --release -m rust/takeout_fast/Cargo.toml &amp;&amp; pip install rust/takeout_fast/target/wheels/takeout_fast-*.whl</div>
+    </section>
     <img class="poster" src="./assets/brand/poster.png" alt="Takeout Metadata Fixer architecture overview">
     <footer class="footer">
       <span>MIT License · muhib-karim/google-takeout-metadata-fixer</span>

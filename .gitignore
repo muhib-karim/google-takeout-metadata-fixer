@@ -48,3 +48,10 @@ desktop.ini
 _temp_*
 temp_zip/
 tail_zip3.bin*
+
+# Rust native accelerator build artifacts
+rust/*/target/
+target/
+*.pyd
+*.dylib
+*.whl

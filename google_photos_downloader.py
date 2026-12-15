@@ -39,14 +39,24 @@ def authenticate():
 
 
 def save_token(creds):
-    """Store the OAuth token readable by the current user only.
+    """Store the OAuth token atomically and readable by the current user only.
 
     The file holds a refresh token, which gives lasting access to the account, so it must
-    not be created with the default (world-readable) permissions.
+    not be created with the default (world-readable) permissions or truncated mid-write.
     """
-    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(creds.to_json())
+    tmp = f"{TOKEN_FILE}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(creds.to_json())
+            f.flush()
+        os.replace(tmp, TOKEN_FILE)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     try:
         os.chmod(TOKEN_FILE, 0o600)  # also tighten a file left by an earlier version
     except OSError:
@@ -105,12 +115,25 @@ def download_item(item, download_dir):
     else:
         download_url = f"{base_url}=d"  # full resolution photo
 
-    resp = requests.get(download_url, timeout=120)
+    resp = requests.get(download_url, timeout=120, stream=True)
     resp.raise_for_status()
 
     part = filepath.with_name(f".{filename}.part")
-    part.write_bytes(resp.content)
-    os.replace(part, filepath)
+    try:
+        if hasattr(resp, "iter_content"):
+            with open(part, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        fh.write(chunk)
+        else:
+            part.write_bytes(resp.content)
+        os.replace(part, filepath)
+    except BaseException:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return True
 
 

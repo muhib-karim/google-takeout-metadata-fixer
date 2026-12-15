@@ -1,0 +1,30 @@
+[package]
+name = "takeout_fast"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust parallel Takeout directory walker, O(1) Aho-Corasick/HashMap sidecar matcher, streaming JPEG/PNG/ZIP scanner, and SHA-256 deduplicator"
+license = "MIT"
+
+[lib]
+name = "takeout_fast"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["dep:pyo3", "pyo3/extension-module"]
+
+[dependencies]
+aho-corasick = "1.1"
+pyo3 = { version = "0.25", optional = true }
+rayon = "1.10"
+serde_json = "1.0"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+walkdir = "2.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

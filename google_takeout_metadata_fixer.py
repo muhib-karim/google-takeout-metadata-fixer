@@ -64,6 +64,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import takeout_accel
+
 # ---------------------------------------------------------------------------
 # CONFIGURATION
 # ---------------------------------------------------------------------------
@@ -84,7 +86,7 @@ PROGRESS_FILE = "fix_metadata_progress.json"
 # ---------------------------------------------------------------------------
 
 def is_media(name):
-    return Path(name).suffix.lower() in MEDIA_EXTENSIONS
+    return takeout_accel.is_media_fast(name)
 
 
 def format_size(nbytes):
@@ -138,15 +140,26 @@ def load_progress(quarantine: bool = True) -> dict[str, Any]:
 
 
 def save_progress(progress: dict[str, Any]) -> None:
+    tmp = f"{PROGRESS_FILE}.tmp.{os.getpid()}"
     for _attempt in range(5):
         try:
-            tmp = PROGRESS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(progress, f)
+                f.flush()
             os.replace(tmp, PROGRESS_FILE)
             return
         except PermissionError:
             time.sleep(1)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
     with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
         json.dump(progress, f)
 
@@ -232,6 +245,17 @@ class ProgressStore:
         if zip_name not in self.completed_zips:
             self.completed_zips.append(zip_name)
 
+    def close(self) -> None:
+        if self._journal is not None:
+            self._journal.close()
+            self._journal = None
+
+    def __enter__(self) -> ProgressStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     def checkpoint(self) -> None:
         """Fold everything recorded so far into the progress file and drop the journal."""
         if self.dry_run:
@@ -306,11 +330,19 @@ def _split_entry(entry: str) -> tuple[str, str]:
 
 def _strip_last_index(name: str) -> tuple[str, int | None]:
     """Remove the last "(N)" from a name. Returns (name without it, N or None)."""
-    matches = list(_INDEX.finditer(name))
-    if not matches:
+    if "(" not in name:
         return name, None
-    last = matches[-1]
-    return name[:last.start()] + name[last.end():], int(last.group(1))
+    pos = len(name)
+    while True:
+        close_pos = name.rfind(")", 0, pos)
+        if close_pos < 2:
+            return name, None
+        j = close_pos
+        while j > 0 and "0" <= name[j - 1] <= "9":
+            j -= 1
+        if j < close_pos and j > 0 and name[j - 1] == "(":
+            return name[: j - 1] + name[close_pos + 1 :], int(name[j:close_pos])
+        pos = close_pos
 
 
 def _utf16_len(text: str) -> int:
@@ -332,12 +364,17 @@ class _Directory:
 
     def __init__(self) -> None:
         self.media: set[str] = set()
+        self.sidecars: list[str] = []
         self.titles: dict[str, str] = {}
         # (name the sidecar is for, duplicate index) -> [(tier, tie-break, sidecar base name)]
         self.by_target: dict[tuple[str, int | None], list[tuple[int, int, str]]] = {}
+        # O(1) borrowing index: target -> [(other_index, tier, tie, sidecar base name)]
+        self.by_target_any: dict[str, list[tuple[int | None, int, int, str]]] = {}
         self.resolved: dict[str, str | None] | None = None
+        self.claimed_values: set[str | None] | None = None
 
     def add_sidecar(self, basename: str) -> None:
+        self.sidecars.append(basename)
         base = basename[: -len(".json")]
         readings: list[tuple[str, int | None]] = [(base, None)]
         stripped, index = _strip_last_index(base)
@@ -354,6 +391,7 @@ class _Directory:
 
     def _add(self, target: str, index: int | None, tier: int, tie: int, basename: str) -> None:
         self.by_target.setdefault((target, index), []).append((tier, tie, basename))
+        self.by_target_any.setdefault(target, []).append((index, tier, tie, basename))
 
 
 class SidecarIndex:
@@ -371,7 +409,28 @@ class SidecarIndex:
     ) -> None:
         self._borrow = borrow
         self._names = set(names)
+        self._titles_raw: dict[str, str] = {
+            k: v for k, v in (titles or {}).items() if isinstance(v, str)
+        }
         self._dirs: dict[str, _Directory] = {}
+        self._dirs_built = False
+        self._rust_resolved: dict[str, str] | None = None
+        self._rust_claimed: set[str] | None = None
+
+        # Zero-overhead Rust fast path: resolve all directories in parallel via Rayon without
+        # constructing intermediate Python _Directory tables unless a dynamic entry is queried.
+        if takeout_accel.using_rust():
+            bulk = takeout_accel.resolve_all_sidecars(
+                list(self._names), self._titles_raw, borrow=self._borrow
+            )
+            if bulk is not None:
+                self._rust_resolved = bulk
+                return
+        self._build_dirs()
+
+    def _build_dirs(self) -> None:
+        if self._dirs_built:
+            return
         for entry in self._names:
             parent, basename = _split_entry(entry)
             if not basename:
@@ -381,10 +440,11 @@ class SidecarIndex:
                 directory.add_sidecar(basename)
             elif is_media(basename):
                 directory.media.add(basename)
-        for entry, title in (titles or {}).items():
+        for entry, title in self._titles_raw.items():
             parent, basename = _split_entry(entry)
-            if isinstance(title, str) and parent in self._dirs:
+            if parent in self._dirs:
                 self._dirs[parent].titles[basename] = title
+        self._dirs_built = True
 
     def __contains__(self, name: object) -> bool:
         return name in self._names
@@ -394,6 +454,26 @@ class SidecarIndex:
 
     def match(self, media_entry: str, json_title_index: Mapping[str, str] | None = None) -> str | None:
         """Return the sidecar entry for a media entry, or None."""
+        if self._rust_resolved is not None:
+            if media_entry in self._names:
+                found_full = self._rust_resolved.get(media_entry)
+                if found_full is not None:
+                    return found_full
+                if json_title_index:
+                    parent, basename = _split_entry(media_entry)
+                    candidate = json_title_index.get(basename)
+                    if isinstance(candidate, str):
+                        cand_parent, _ = _split_entry(candidate)
+                        if self._rust_claimed is None:
+                            self._rust_claimed = set(self._rust_resolved.values())
+                        if cand_parent == parent and candidate not in self._rust_claimed:
+                            return candidate
+                return None
+            # Unseen dynamic media entry: hydrate directory structures and fall back cleanly.
+            self._build_dirs()
+            self._rust_resolved = None
+            self._rust_claimed = None
+
         parent, basename = _split_entry(media_entry)
         directory = self._dirs.get(parent)
         if directory is None:
@@ -401,8 +481,10 @@ class SidecarIndex:
         if basename not in directory.media:
             directory.media.add(basename)
             directory.resolved = None
+            directory.claimed_values = None
         if directory.resolved is None:
             directory.resolved = _resolve_directory(directory, borrow=self._borrow)
+            directory.claimed_values = None
         found = directory.resolved.get(basename)
         if found is not None:
             return parent + found
@@ -413,7 +495,9 @@ class SidecarIndex:
             candidate = json_title_index.get(basename)
             if isinstance(candidate, str):
                 cand_parent, cand_base = _split_entry(candidate)
-                if cand_parent == parent and cand_base not in set(directory.resolved.values()):
+                if directory.claimed_values is None:
+                    directory.claimed_values = set(directory.resolved.values())
+                if cand_parent == parent and cand_base not in directory.claimed_values:
                     return candidate
         return None
 
@@ -470,6 +554,12 @@ def _title_matches(title: str | None, basename: str) -> bool:
 
 def _resolve_directory(directory: _Directory, *, borrow: bool = True) -> dict[str, str | None]:
     """Assign a sidecar (or None) to every media file of a directory."""
+    if takeout_accel.using_rust():
+        rust_res = takeout_accel.resolve_directory_sidecars(
+            list(directory.media), directory.sidecars, directory.titles, borrow=borrow
+        )
+        if rust_res is not None:
+            return {m: rust_res.get(m) for m in directory.media}
     resolved: dict[str, str | None] = {}
     claimed: set[str] = set()
     pending = sorted(directory.media)
@@ -530,24 +620,22 @@ def _resolve_directory(directory: _Directory, *, borrow: bool = True) -> dict[st
             resolved[media] = free[0]
             claimed.add(free[0])
 
-    # 5. Borrowing: a sidecar for the same name with a different duplicate index, but only
-    #    one that no file in this directory matched (its own file is not in the zip).
+    # 5. O(1) Borrowing: look up only `stripped` and its stem in `by_target_any`
+    #    instead of scanning every sidecar in the directory (eliminates O(M * S) blowup).
     for media in pending if borrow else ():
         if media in resolved:
             continue
         stripped, index = _strip_last_index(media)
+        stem = os.path.splitext(stripped)[0]
         options: list[tuple[int, int, int, int, str]] = []
-        for (target, other), entries in directory.by_target.items():
-            if other == index:
-                continue
-            for tier, tie, side in entries:
-                if target == stripped:
-                    rank = tier
-                elif target == os.path.splitext(stripped)[0] and target != stripped:
+        for other, tier, tie, side in directory.by_target_any.get(stripped, ()):
+            if other != index:
+                options.append((tier, 0 if other is None else 1, other or 0, tie, side))
+        if stem != stripped:
+            for other, tier, tie, side in directory.by_target_any.get(stem, ()):
+                if other != index:
                     rank = _STEM_OLD if tier == _PLAIN else _STEM_NEW
-                else:
-                    continue
-                options.append((rank, 0 if other is None else 1, other or 0, tie, side))
+                    options.append((rank, 0 if other is None else 1, other or 0, tie, side))
         for *_, side in sorted(options):
             if side not in claimed:
                 resolved[media] = side
@@ -1022,9 +1110,12 @@ def content_suffix(path: str | os.PathLike[str]) -> str | None:
     return _SUFFIX_BY_IMAGE_KIND[actual]
 
 
-def _copy_named_for_content(path: str | os.PathLike[str]) -> Path | None:
+def _copy_named_for_content(
+    path: str | os.PathLike[str], suffix: str | None = None
+) -> Path | None:
     """A copy of a mislabelled image under an extension that fits it, or None if none is needed or possible."""
-    suffix = content_suffix(path)
+    if suffix is None:
+        suffix = content_suffix(path)
     if suffix is None:
         return None
     original = Path(path)
@@ -1047,8 +1138,11 @@ def _run_batch_by_content(
     batch = list(file_args_list)
     detours: dict[int, tuple[Path, Path]] = {}  # position in the batch -> (file, copy)
     try:
-        for i, (path, args) in enumerate(batch):
-            copy = _copy_named_for_content(path)
+        suffixes = takeout_accel.scan_content_suffixes([p for p, _ in batch])
+        for i, ((path, args), suffix) in enumerate(zip(batch, suffixes, strict=True)):
+            if suffix is None:
+                continue
+            copy = _copy_named_for_content(path, suffix=suffix)
             if copy is not None:
                 detours[i] = (Path(path), copy)
                 batch[i] = (copy, args)
@@ -1217,9 +1311,9 @@ class TargetResolver:
     """Finds the file in the output folder that a zip entry's metadata should be written to."""
 
     def __init__(self, output_dir: Path, store: ProgressStore | None = None) -> None:
-        self.files: dict[str, Path] = {
-            f.name: f for f in sorted(output_dir.iterdir()) if f.is_file() and is_media(f.name)
-        }
+        scanned = takeout_accel.walk_media_dir(output_dir, recursive=False)
+        self.files: dict[str, Path] = {name: Path(full) for name, full, _sz in scanned}
+        self._sizes: dict[str, int] = {name: sz for name, _full, sz in scanned}
         # "IMG_1.jpg" -> [IMG_1_1.jpg, IMG_1_2.jpg, ...]: copies renamed on a name clash
         self.renamed: dict[str, list[Path]] = {}
         numbered: dict[str, list[tuple[int, Path]]] = {}
@@ -1289,11 +1383,15 @@ class TargetResolver:
 
         # An untouched file has exactly the size recorded in the zip.
         for path in free:
-            try:
-                if path.stat().st_size == size:
-                    return path, "ok"
-            except OSError:
-                continue
+            cached_sz = self._sizes.get(path.name)
+            if cached_sz is None:
+                try:
+                    cached_sz = path.stat().st_size
+                    self._sizes[path.name] = cached_sz
+                except OSError:
+                    continue
+            if cached_sz == size:
+                return path, "ok"
 
         # The same photo listed twice (two albums): its file already got this very metadata,
         # from a zip entry of the same size. The size matters because phones name a second
@@ -1324,6 +1422,7 @@ class TargetResolver:
         self.claims.setdefault(path.name, entry_key)
         self.applied[path.name] = metadata
         self.applied_size[path.name] = size
+        self._sizes.pop(path.name, None)
 
 
 def _same_photo(first: dict[str, Any], second: dict[str, Any]) -> bool:
@@ -1754,20 +1853,21 @@ def read_export(sources: Sequence[tuple[str, str]], *, local: bool) -> ExportSid
         started = time.time()
         reader: Callable[[str], bytes]
         try:
-            if local:
+            pairing = "name"
+            if local and takeout_accel.using_rust():
+                entries, parsed = takeout_accel.read_local_zip_sidecars(source)
+                sized_json = [(size, name) for size, name in entries if name.endswith(".json")]
+                reader = partial(_local_read_sidecar, source)
+            elif local:
                 entries = local_get_zip_listing(source)
+                sized_json = [(size, name) for size, name in entries if name.endswith(".json")]
+                parsed = local_read_jsons(source, [name for _, name in sized_json])
+                reader = partial(_local_read_sidecar, source)
             else:
                 entries = adb_get_zip_listing(source)
                 if not entries:
                     raise OSError("the device returned no listing (disconnected, or unzip failed)")
-            sized_json = [(size, name) for size, name in entries if name.endswith(".json")]
-            pairing = "name"
-            # Locally each sidecar is read by name. Over ADB they arrive as one stream (a single
-            # call instead of thousands), which is then cut at the sizes from the listing.
-            if local:
-                parsed = local_read_jsons(source, [name for _, name in sized_json])
-                reader = partial(_local_read_sidecar, source)
-            else:
+                sized_json = [(size, name) for size, name in entries if name.endswith(".json")]
                 parsed, pairing = pair_json_stream(adb_stream_all_jsons(source), sized_json)
                 reader = partial(adb_stream_single_json, source)
         except (OSError, zipfile.BadZipFile) as exc:  # AdbError is an OSError
@@ -2132,6 +2232,7 @@ def main() -> None:
     finally:
         # Also reached on Ctrl-C: whatever finished is kept
         store.checkpoint()
+        store.close()
 
     # Final summary
     elapsed = time.time() - overall_start
