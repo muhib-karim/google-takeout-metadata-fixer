@@ -22,6 +22,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/muhib-karim/google-takeout-metadata-fixer" alt="License: MIT"></a>
   <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/actions/workflows/ci.yml"><img src="https://github.com/muhib-karim/google-takeout-metadata-fixer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.10%20%E2%80%93%203.15-blue" alt="Python 3.10 to 3.15">
+  <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/releases/latest"><img src="https://img.shields.io/github/v/release/muhib-karim/google-takeout-metadata-fixer?style=for-the-badge&color=F6B13E&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/stargazers"><img src="https://img.shields.io/github/stars/muhib-karim/google-takeout-metadata-fixer?style=for-the-badge&color=FBBF24&label=Stars" alt="GitHub Stars"></a>
+  <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/network/members"><img src="https://img.shields.io/github/forks/muhib-karim/google-takeout-metadata-fixer?style=for-the-badge&color=38BDF8&label=Forks" alt="GitHub Forks"></a>
+  <a href="https://buymeacoffee.com/muhib.karim"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=071222&labelColor=0B192E" alt="Buy Me a Coffee"></a>
 </p>
 
 ---
@@ -260,7 +264,14 @@ Issues and pull requests are welcome, especially new Takeout naming edge cases (
 
 ## Support
 
-If this project saved you time, you can support maintenance on [Ko-fi](https://ko-fi.com/ai_dev_2024).
+<p align="center">
+  If <strong>Google Takeout Metadata Fixer</strong> saves you time, consider supporting ongoing development:
+</p>
+<p align="center">
+  <a href="https://buymeacoffee.com/muhib.karim" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="48">
+  </a>
+</p>
 
 [![ZAI Community](https://img.shields.io/badge/Part%20of-ZAI%20Start--up%20Community-8b5cf6?style=flat-square)](https://startup.z.ai/)
 
