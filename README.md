@@ -23,6 +23,7 @@
   <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/actions/workflows/ci.yml"><img src="https://github.com/muhib-karim/google-takeout-metadata-fixer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.10%20%E2%80%93%203.15-blue" alt="Python 3.10 to 3.15">
   <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/releases/latest"><img src="https://img.shields.io/github/v/release/muhib-karim/google-takeout-metadata-fixer?style=for-the-badge&color=F6B13E&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/releases"><img src="https://img.shields.io/github/downloads/muhib-karim/google-takeout-metadata-fixer/total?style=for-the-badge&color=22C55E&label=Total%20Downloads" alt="Total Downloads"></a>
   <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/stargazers"><img src="https://img.shields.io/github/stars/muhib-karim/google-takeout-metadata-fixer?style=for-the-badge&color=FBBF24&label=Stars" alt="GitHub Stars"></a>
   <a href="https://github.com/muhib-karim/google-takeout-metadata-fixer/network/members"><img src="https://img.shields.io/github/forks/muhib-karim/google-takeout-metadata-fixer?style=for-the-badge&color=38BDF8&label=Forks" alt="GitHub Forks"></a>
   <a href="https://buymeacoffee.com/muhib.karim"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=071222&labelColor=0B192E" alt="Buy Me a Coffee"></a>
